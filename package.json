@@ -1,11 +1,9 @@
 {
-  "name": "astral-trade-server",
+  "name": "capturemob-trade-relay",
   "version": "1.0.0",
+  "description": "CaptureMob グローバル・トレード 中継サーバー（Render 用）",
   "main": "server.js",
-  "scripts": {
-    "start": "node server.js"
-  },
-  "dependencies": {
-    "ws": "^8.18.0"
-  }
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=18" },
+  "dependencies": { "ws": "^8.17.0" }
 }
