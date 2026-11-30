@@ -1,0 +1,19 @@
+# Render の「Blueprint」用（Dashboard から手動で作る場合は、同じ内容を画面で設定すればOK）
+services:
+  - type: web
+    name: astral-trade-server
+    runtime: node
+    plan: free
+    # rootDir: tools/trade-relay      # このフォルダをリポジトリの中に置いたときは、package.json のあるフォルダを指定する
+    buildCommand: npm install
+    startCommand: node server.js
+    healthCheckPath: /health
+    envVars:
+      # マジカル交換を使うなら、無料の Upstash Redis の値を入れる（README 参照）
+      - key: UPSTASH_REDIS_REST_URL
+        sync: false
+      - key: UPSTASH_REDIS_REST_TOKEN
+        sync: false
+      # 動作確認で1人で2台から試すときだけ 1 にする（確認後は削除）
+      # - key: ALLOW_SELF
+      #   value: "1"

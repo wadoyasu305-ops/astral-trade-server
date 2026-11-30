@@ -6,7 +6,11 @@
  *  - マジカル交換 … 預けた個体を、お互いの導入MODに存在する種類どうしで自動マッチングして保管する（要: 永続ディスク = DATA_DIR）
  *  - 本人確認 … クライアントが Mojang のセッションサーバーに「このnonceで参加」と申告 → ここで hasJoined で検証する
  *
- * 環境変数: PORT（Renderが自動設定） / DATA_DIR（永続ディスクのパス。設定するとマジカル交換が有効になる）
+ * 環境変数:
+ *   PORT … Renderが自動設定
+ *   マジカル交換の預かりデータの保存先（どちらか1つ。設定するとマジカル交換が有効になる）
+ *     UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN … 無料の Upstash Redis（Render の無料プランでも使える・おすすめ）
+ *     DATA_DIR … 永続ディスクのパス（Render の有料プラン + Disk）
  */
 const http = require('http');
 const fs = require('fs');
@@ -16,9 +20,16 @@ const { WebSocketServer } = require('ws');
 
 const PORT = parseInt(process.env.PORT || '8080', 10);
 const DATA_DIR = process.env.DATA_DIR || '';
-const DURABLE = DATA_DIR !== '';
-const STATE_FILE = DURABLE ? path.join(DATA_DIR, 'state.json') : '';
+const REDIS_URL = (process.env.UPSTASH_REDIS_REST_URL || '').replace(/\/+$/, '');
+const REDIS_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN || '';
+const USE_REDIS = !!(REDIS_URL && REDIS_TOKEN);
+const DURABLE = USE_REDIS || DATA_DIR !== '';                       // 預かりデータを保存できる = マジカル交換が使える
+const STATE_FILE = (!USE_REDIS && DATA_DIR) ? path.join(DATA_DIR, 'state.json') : '';
+let storageOk = true;                                                // 起動時に保存先を読めなかったら false（マジカル交換だけ止める）
 
+// 同じアカウント・同じUUID（Prism Launcher のオフラインのサブ垢や、1人で2台）、同じLAN・同じIPからでもマッチ・交換できる（IPでは判定しない）。
+// 自分自身とはマッチしたくない場合だけ BLOCK_SELF=1 にする
+const ALLOW_SELF = process.env.BLOCK_SELF !== '1';
 const MAX_PAYLOAD = 1024 * 1024;     // 1メッセージの最大サイズ
 const MAX_SLOTS = 6;                 // 1人が出せる個体の最大数
 const MAX_NBT_CHARS = 150000;        // 1体のデータの最大サイズ（文字数）
@@ -34,26 +45,63 @@ const trades = new Map();            // tradeId -> trade（途中経過を覚え
 let deposits = new Map();            // depositId -> deposit（マジカル交換の待機中）
 let results = new Map();             // uuid -> [{depositId, slot, partner}]（マッチ済み・未受け取り）
 
-function loadState() {
-  if (!DURABLE) return;
-  try {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    const j = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
-    deposits = new Map((j.deposits || []).map(d => [d.id, d]));
-    results = new Map(Object.entries(j.results || {}));
-    console.log(`state loaded: deposits=${deposits.size} results=${results.size}`);
-  } catch (e) {
-    if (e.code !== 'ENOENT') console.error('state load failed', e);
-  }
+// ---- 保存先（Upstash Redis の REST API、または永続ディスクのファイル）
+async function redis(cmd) {
+  const r = await fetch(REDIS_URL, { method: 'POST', headers: { Authorization: `Bearer ${REDIS_TOKEN}`, 'Content-Type': 'application/json' }, body: JSON.stringify(cmd) });
+  if (!r.ok) throw new Error('redis ' + r.status);
+  const j = await r.json();
+  if (j.error) throw new Error('redis ' + j.error);
+  return j.result;
 }
-function saveState() {
+/** 複数のコマンドを、全部成功か全部失敗かの1回で実行する（マッチの保存を途中で切らさないため） */
+async function redisMulti(cmds) {
+  const r = await fetch(REDIS_URL + '/multi-exec', { method: 'POST', headers: { Authorization: `Bearer ${REDIS_TOKEN}`, 'Content-Type': 'application/json' }, body: JSON.stringify(cmds) });
+  if (!r.ok) throw new Error('redis multi ' + r.status);
+  const j = await r.json();
+  if (Array.isArray(j) && j.some(x => x && x.error)) throw new Error('redis multi error');
+}
+
+async function loadState() {
   if (!DURABLE) return;
+  if (USE_REDIS) {
+    const depKeys = await redis(['KEYS', 'cm:dep:*']), resKeys = await redis(['KEYS', 'cm:res:*']);
+    for (const k of depKeys) { const v = await redis(['GET', k]); if (v) { const d = JSON.parse(v); deposits.set(d.id, d); } }
+    for (const k of resKeys) { const v = await redis(['GET', k]); if (v) results.set(k.slice('cm:res:'.length), JSON.parse(v)); }
+  } else {
+    try {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+      const j = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+      deposits = new Map((j.deposits || []).map(d => [d.id, d]));
+      results = new Map(Object.entries(j.results || {}));
+    } catch (e) { if (e.code !== 'ENOENT') throw e; }
+  }
+  // すでにマッチ済み（結果が出ている）のに残っていた預かりは、二重にマッチしないよう捨てる
+  for (const list of results.values()) for (const r of list) deposits.delete(r.depositId);
+  console.log(`state loaded: deposits=${deposits.size} results=${results.size} (${USE_REDIS ? 'redis' : 'file'})`);
+}
+function saveFile() {
   try {
     const tmp = STATE_FILE + '.tmp';
-    const j = { deposits: [...deposits.values()], results: Object.fromEntries(results) };
-    fs.writeFileSync(tmp, JSON.stringify(j));
+    fs.writeFileSync(tmp, JSON.stringify({ deposits: [...deposits.values()], results: Object.fromEntries(results) }));
     fs.renameSync(tmp, STATE_FILE);          // 書き込み途中で落ちても壊れないよう、置き換えで保存する
-  } catch (e) { console.error('state save failed', e); }
+  } catch (e) { console.error('state save failed', e); throw e; }
+}
+async function persistDeposit(dep) { if (USE_REDIS) await redis(['SET', 'cm:dep:' + dep.id, JSON.stringify(dep)]); else saveFile(); }
+async function dropDeposit(id) { if (USE_REDIS) await redis(['DEL', 'cm:dep:' + id]); else saveFile(); }
+async function persistResults(uuid) {
+  const l = results.get(uuid);
+  if (USE_REDIS) { if (l && l.length) await redis(['SET', 'cm:res:' + uuid, JSON.stringify(l)]); else await redis(['DEL', 'cm:res:' + uuid]); }
+  else saveFile();
+}
+/** マッチ成立の保存: 双方の結果を先に、そのあと預かりを消す（Redisでは1回の不可分な実行） */
+async function persistMatch(o, dep) {
+  if (USE_REDIS) {
+    await redisMulti([
+      ['SET', 'cm:res:' + o.uuid, JSON.stringify(results.get(o.uuid) || [])],
+      ['SET', 'cm:res:' + dep.uuid, JSON.stringify(results.get(dep.uuid) || [])],
+      ['DEL', 'cm:dep:' + o.id], ['DEL', 'cm:dep:' + dep.id]
+    ]);
+  } else saveFile();
 }
 
 // ------------------------------------------------------------------ 補助
@@ -93,6 +141,7 @@ function newRoom(mode) {
   return room;
 }
 function pairUp(room, a, b) {
+  console.log(`matched(${room.mode}): ${a.info.name} <-> ${b.info.name}`);
   room.members = [a, b];
   a.room = room; b.room = room;
   send(a, { t: 'matched', mode: room.mode, partner: publicInfo(b) });
@@ -142,6 +191,10 @@ function leaveRoom(ws) {
 function dropFromQueue(ws) { const i = queue.indexOf(ws); if (i >= 0) queue.splice(i, 1); }
 
 // ------------------------------------------------------------------ 交換の実行（2段階: 各自が預かり → 両方OKで受け渡し）
+function sideOf(tr, ws) {
+  const i = tr.room.members.indexOf(ws);
+  return i >= 0 ? i : tr.uuids.indexOf(ws.info.uuid);
+}
 function startTrade(room) {
   const [a, b] = room.members;
   const id = crypto.randomBytes(12).toString('hex');
@@ -172,7 +225,7 @@ function abortTrade(tr, reason) {
 function onPrepared(ws, m) {
   const tr = trades.get(String(m.trade));
   if (!tr || tr.state !== 'preparing') return;
-  const i = tr.uuids.indexOf(ws.info.uuid);
+  const i = sideOf(tr, ws);
   if (i < 0) return;
   tr.prepared[i] = !!m.ok;
   if (!m.ok) return abortTrade(tr, 'prepare_failed');
@@ -198,7 +251,7 @@ function onResolve(ws, m) {
   const tr = trades.get(String(m.trade));
   const id = String(m.trade);
   if (!tr) return send(ws, { t: 'resolve_result', trade: id, state: 'unknown' });
-  const i = tr.uuids.indexOf(ws.info.uuid);
+  const i = sideOf(tr, ws);
   if (i < 0) return send(ws, { t: 'resolve_result', trade: id, state: 'unknown' });
   if (tr.state === 'finished') return send(ws, tr.acked[i] ? { t: 'resolve_result', trade: id, state: 'done' } : finishPayload(tr, i));
   if (tr.state === 'aborted') return send(ws, { t: 'resolve_result', trade: id, state: 'aborted' });
@@ -206,14 +259,16 @@ function onResolve(ws, m) {
 }
 
 // ------------------------------------------------------------------ マジカル交換
-function tryMagicMatch(dep) {
+async function tryMagicMatch(dep) {
   for (const o of deposits.values()) {
-    if (o.id === dep.id || o.uuid === dep.uuid) continue;
+    if (o.id === dep.id || (!ALLOW_SELF && o.uuid === dep.uuid)) continue;
     if (!o.mods.includes(dep.type) || !dep.mods.includes(o.type)) continue;
-    deposits.delete(o.id); deposits.delete(dep.id);
+    console.log(`magic matched: ${o.name}(${o.type}) <-> ${dep.name}(${dep.type})`);
+    deposits.delete(o.id); deposits.delete(dep.id);          // 先にメモリ上で確保して、同時に別の人とマッチしないようにする
     addResult(o.uuid, { depositId: o.id, slot: dep.slot, partner: { uuid: dep.uuid, name: dep.name, country: dep.country, verified: dep.verified } });
     addResult(dep.uuid, { depositId: dep.id, slot: o.slot, partner: { uuid: o.uuid, name: o.name, country: o.country, verified: o.verified } });
-    saveState();
+    try { await persistMatch(o, dep); }
+    catch (e) { console.error('persist match failed', e); }   // 保存できなくてもメモリ上は成立済み。次の起動で整合する
     pushResults(o.uuid); pushResults(dep.uuid);
     return true;
   }
@@ -229,7 +284,7 @@ function pushResults(uuid) {
 const server = http.createServer((req, res) => {
   if (req.url === '/' || req.url === '/health') {
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, durable: DURABLE, online: clients.size }));
+    res.end(JSON.stringify({ ok: true, durable: DURABLE && storageOk, storage: USE_REDIS ? 'redis' : (DATA_DIR ? 'file' : 'none'), online: clients.size }));
   } else { res.writeHead(404); res.end(); }
 });
 const wss = new WebSocketServer({ server, path: '/ws', maxPayload: MAX_PAYLOAD });
@@ -239,7 +294,7 @@ wss.on('connection', ws => {
   ws.alive = true; ws.room = null; ws.info = null; ws.msgCount = 0; ws.lastChat = 0;
   ws.nonce = crypto.randomBytes(12).toString('hex');
   clients.add(ws);
-  send(ws, { t: 'challenge', nonce: ws.nonce, durable: DURABLE });
+  send(ws, { t: 'challenge', nonce: ws.nonce, durable: DURABLE && storageOk });
   ws.on('pong', () => { ws.alive = true; });
   ws.on('message', async data => {
     if (++ws.msgCount > 400) return ws.close(1008, 'rate');      // 10秒あたり400通まで
@@ -269,7 +324,8 @@ async function handle(ws, m) {
       uuid, name: vname, country: String(m.country || '').toUpperCase().slice(0, 2), verified,
       mods: new Set((Array.isArray(m.mods) ? m.mods : []).slice(0, 20000).map(String))
     };
-    return send(ws, { t: 'welcome', durable: DURABLE, verified, online: clients.size });
+    console.log(`hello: ${vname} verified=${verified} country=${ws.info.country} mods=${ws.info.mods.size}`);
+    return send(ws, { t: 'welcome', durable: DURABLE && storageOk, verified, online: clients.size });
   }
   if (!ws.info) return send(ws, { t: 'error', msg: 'no_hello' });
 
@@ -288,7 +344,7 @@ async function handle(ws, m) {
     }
     case 'queue': {
       leaveRoom(ws); dropFromQueue(ws);
-      const other = queue.find(w => w !== ws && w.readyState === 1 && !w.room && w.info.uuid !== ws.info.uuid);
+      const other = queue.find(w => w !== ws && w.readyState === 1 && !w.room && (ALLOW_SELF || w.info.uuid !== ws.info.uuid));
       if (other) {
         dropFromQueue(other);
         const room = newRoom('random'); room.code = 'r' + crypto.randomBytes(6).toString('hex'); rooms.set(room.code, room);
@@ -335,7 +391,7 @@ async function handle(ws, m) {
       return;
     }
     case 'prepared': return onPrepared(ws, m);
-    case 'finish_ack': { const tr = trades.get(String(m.trade)); if (tr) { const i = tr.uuids.indexOf(ws.info.uuid); if (i >= 0) tr.acked[i] = true; } return; }
+    case 'finish_ack': { const tr = trades.get(String(m.trade)); if (tr) { const i = sideOf(tr, ws); if (i >= 0) tr.acked[i] = true; } return; }
     case 'resolve': return onResolve(ws, m);
     case 'chat': {
       const room = ws.room; if (!room) return;
@@ -349,31 +405,45 @@ async function handle(ws, m) {
 
     case 'magic_deposit': {
       if (!DURABLE) return send(ws, { t: 'error', msg: 'not_durable' });
-      const s = m.slot, id = String(m.depositId || '');
-      if (!id || id.length > 64 || !slotOk(s, null)) return send(ws, { t: 'error', msg: 'invalid_offer' });
+      if (!storageOk) return send(ws, { t: 'error', msg: 'storage_error' });
+      const sl = m.slot, id = String(m.depositId || '');
+      if (!id || id.length > 64 || !slotOk(sl, null)) return send(ws, { t: 'error', msg: 'invalid_offer' });
       if (deposits.has(id)) { const d = deposits.get(id); d.mods = [...ws.info.mods]; return send(ws, { t: 'magic_waiting', depositId: id }); }
-      const dep = { id, uuid: ws.info.uuid, name: ws.info.name, country: ws.info.country, verified: ws.info.verified, type: s.type, slot: cleanSlot(s), mods: [...ws.info.mods], created: now() };
+      if ([...(results.get(ws.info.uuid) || [])].some(r => r.depositId === id)) return pushResults(ws.info.uuid);   // もうマッチ済み（受け取り待ち）
+      const dep = { id, uuid: ws.info.uuid, name: ws.info.name, country: ws.info.country, verified: ws.info.verified, type: sl.type, slot: cleanSlot(sl), mods: [...ws.info.mods], created: now() };
+      console.log(`magic deposit: ${dep.name} ${dep.type} (waiting=${deposits.size + 1})`);
       deposits.set(id, dep);
-      saveState();
-      if (!tryMagicMatch(dep)) send(ws, { t: 'magic_waiting', depositId: id });
+      try { await persistDeposit(dep); }
+      catch (e) { deposits.delete(id); console.error('persist deposit failed', e); return send(ws, { t: 'error', msg: 'storage_error' }); }
+      if (!(await tryMagicMatch(dep))) send(ws, { t: 'magic_waiting', depositId: id });
       return;
     }
     case 'magic_poll': {
       for (const d of deposits.values()) if (d.uuid === ws.info.uuid) { d.mods = [...ws.info.mods]; send(ws, { t: 'magic_waiting', depositId: d.id }); }
+      // 待っている間に、新しく入った相手とマッチできるか試す（相手のMOD一覧が変わっている場合もあるため）
+      for (const d of [...deposits.values()]) if (d.uuid === ws.info.uuid && deposits.has(d.id)) await tryMagicMatch(d);
       pushResults(ws.info.uuid);
       return;
     }
     case 'magic_ack': {
       const id = String(m.depositId || ''), l = results.get(ws.info.uuid);
-      if (l) { const rest = l.filter(r => r.depositId !== id); if (rest.length) results.set(ws.info.uuid, rest); else results.delete(ws.info.uuid); saveState(); }
+      if (l) {
+        const rest = l.filter(r => r.depositId !== id);
+        if (rest.length) results.set(ws.info.uuid, rest); else results.delete(ws.info.uuid);
+        try { await persistResults(ws.info.uuid); } catch (e) { console.error('persist ack failed', e); }
+      }
       return;
     }
     case 'magic_cancel': {
       const id = String(m.depositId || ''), d = deposits.get(id);
-      if (d && d.uuid === ws.info.uuid) { deposits.delete(id); saveState(); return send(ws, { t: 'magic_cancel_ok', depositId: id }); }
+      if (d && d.uuid === ws.info.uuid) {
+        deposits.delete(id);
+        try { await dropDeposit(id); } catch (e) { deposits.set(id, d); return send(ws, { t: 'error', msg: 'storage_error' }); }
+        return send(ws, { t: 'magic_cancel_ok', depositId: id });
+      }
       const pending = (results.get(ws.info.uuid) || []).some(r => r.depositId === id);
       if (pending) return send(ws, { t: 'magic_cancel_denied', depositId: id });
-      return send(ws, { t: 'magic_cancel_ok', depositId: id });     // もう存在しない（受け取り済み or 中継サーバーが忘れた）
+      return send(ws, { t: 'magic_cancel_ok', depositId: id });     // もう存在しない（受け取り済み）
     }
     default: return;
   }
@@ -386,5 +456,16 @@ setInterval(() => {
   for (const [id, tr] of trades) if (tr.state !== 'preparing' && t - tr.created > TRADE_KEEP_MS) trades.delete(id);
 }, 10000);
 
-loadState();
-server.listen(PORT, () => console.log(`trade relay listening on :${PORT} (durable=${DURABLE})`));
+async function start() {
+  try { await loadState(); }
+  catch (e) {
+    console.error('state load failed — magical trade disabled until storage works', e);
+    storageOk = false;
+    const retry = setInterval(async () => { try { await loadState(); storageOk = true; clearInterval(retry); } catch (e2) { console.error('state retry failed', e2.message); } }, 15000);
+  }
+  server.listen(PORT, '0.0.0.0', () => console.log(`trade relay listening on :${PORT} (durable=${DURABLE && storageOk}, storage=${USE_REDIS ? 'redis' : DATA_DIR ? 'file' : 'none'})`));
+}
+process.on('unhandledRejection', e => console.error('unhandledRejection', e));    // 1回のエラーでサーバーが落ちないように
+process.on('uncaughtException', e => console.error('uncaughtException', e));
+if (require.main === module) start();
+module.exports = { handle, clients, getDeposits: () => deposits, getResults: () => results };   // （動作テスト用）
