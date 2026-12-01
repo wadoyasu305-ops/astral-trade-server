@@ -5,6 +5,10 @@
  *  - 合言葉交換 / ランダム交換 … 接続中の2人を部屋でつなぎ、提示・ロック・最終確認の状態をこのサーバーが管理する（すり替え防止の本体）
  *  - マジカル交換 … 預けた個体を、お互いの導入MODに存在する種類どうしで自動マッチングして保管する（要: 永続ディスク = DATA_DIR）
  *  - 本人確認 … クライアントが Mojang のセッションサーバーに「このnonceで参加」と申告 → ここで hasJoined で検証する
+ *  - オンラインPvP … バニラ限定 / MODあり無制限 のキュー分離（1体 or 3体）。マッチ後に「見せ合い・選出（30秒）」→ バトル中の同期を中継 → 勝敗でElo更新
+ *  - 世界レートランキング … TOP50（順位・MCID・出身国・レート・連勝・相棒アイコン）。Upstash Redis（または DATA_DIR）へ永続保存
+ *  - 世界観戦 … 進行中のPvPの一覧を配信し、誰でも観戦（実況テロップ・応援エール）
+ *  - オンラインPvE協力タワー … 2〜8人のロビー、相棒の選出、全員の「共通MOD」の積集合から敵・ボスを抽選（ホストの案をサーバーが検証して配布）、階層ごとの同期
  *
  * 環境変数:
  *   PORT … Renderが自動設定
@@ -38,6 +42,31 @@ const FINAL_COUNTDOWN_MS = 3000;     // 両者ロック後、最終決定が押�
 const PREPARE_TIMEOUT_MS = 20000;    // 交換の準備（各自のサーバーでの預かり）の待ち時間
 const TRADE_KEEP_MS = 6 * 3600 * 1000;
 
+// ---- オンライン対戦の設定（テスト用に環境変数で上書きできる）
+const envInt = (k, d) => { const v = parseInt(process.env[k] || '', 10); return Number.isFinite(v) ? v : d; };
+const RATING_START = 1500;                              // レートの初期値
+const RATING_FLOOR = 100;
+const RANK_TOP = 50;                                    // 世界ランキングの表示件数
+const RANK_ALLOW_UNVERIFIED = process.env.RANK_ALLOW_UNVERIFIED === '1';   // 既定: Mojang本人確認ができた2人の試合だけレートが動く（なりすまし対策）
+const PAIR_LIMIT_PER_HOUR = envInt('PAIR_LIMIT_PER_HOUR', 6);              // 同じ2人でレートが動くのは1時間に6戦まで
+const PARTY_MS = envInt('PARTY_MS', 20000);             // マッチ後、手持ち6体を送る時間
+const PICK_MS = envInt('PICK_MS', 30000);               // 見せ合い・選出の制限時間
+const AUTO_PICK_GRACE_MS = envInt('AUTO_PICK_GRACE_MS', 8000);
+const START_DELAY_MS = envInt('START_DELAY_MS', 4000);  // 稲妻VSカットインを流す時間
+const BATTLE_MAX_MS = envInt('BATTLE_MAX_MS', 10 * 60 * 1000);
+const SYNC_MAX_CHARS = 4000;                            // 同期1通の最大サイズ
+const SPEC_MAX = envInt('SPEC_MAX', 200);               // 1試合あたりの観戦者の上限
+const PVP_MAX_NBT = envInt('PVP_MAX_NBT', 60000);       // PvPに出す1体のデータの最大サイズ（観戦者にも配るため交換より小さめ）
+const PVE_MAX_PLAYERS = 8, PVE_MAX_PICKS = 2, PVE_MAX_FLOORS = 120;
+const PVE_HP_PER_PLAYER = 0.6, PVE_COUNT_PER_PLAYER = 0.5;    // 人数スケーリング: 1人増えるごとに 敵HP +60% / 出現数 +50%
+const PLAN_TIMEOUT_MS = envInt('PLAN_TIMEOUT_MS', 20000);
+// ---- リアルタイム同期（20Hz = 50msごとの状態フレーム）
+const FRAME_MIN_MS = envInt('FRAME_MIN_MS', 35);        // 1人あたり最大 約28フレーム/秒（20Hzに余裕を持たせた上限）
+const FRAME_MAX_CHARS = 6000;
+const HIT_MAX = 5000;                                   // 1回の攻撃ダメージの上限
+const HIT_BUDGET_PER_SEC = envInt('HIT_BUDGET_PER_SEC', 4000);     // 1秒あたりの総ダメージ上限（改造クライアント対策）
+const RAID_BUDGET_PER_SEC = envInt('RAID_BUDGET_PER_SEC', 2500);
+
 // ------------------------------------------------------------------ 状態
 const rooms = new Map();             // code -> room
 const queue = [];                    // ランダム交換の待機列(ws)
@@ -67,22 +96,25 @@ async function loadState() {
     const depKeys = await redis(['KEYS', 'cm:dep:*']), resKeys = await redis(['KEYS', 'cm:res:*']);
     for (const k of depKeys) { const v = await redis(['GET', k]); if (v) { const d = JSON.parse(v); deposits.set(d.id, d); } }
     for (const k of resKeys) { const v = await redis(['GET', k]); if (v) results.set(k.slice('cm:res:'.length), JSON.parse(v)); }
+    await loadRanks();
   } else {
     try {
       fs.mkdirSync(DATA_DIR, { recursive: true });
       const j = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
       deposits = new Map((j.deposits || []).map(d => [d.id, d]));
       results = new Map(Object.entries(j.results || {}));
+      for (const p of (j.ranks || [])) if (p && p.uuid) ranks.set(p.uuid, normRank(p));
+      rankDirty = true;
     } catch (e) { if (e.code !== 'ENOENT') throw e; }
   }
   // すでにマッチ済み（結果が出ている）のに残っていた預かりは、二重にマッチしないよう捨てる
   for (const list of results.values()) for (const r of list) deposits.delete(r.depositId);
-  console.log(`state loaded: deposits=${deposits.size} results=${results.size} (${USE_REDIS ? 'redis' : 'file'})`);
+  console.log(`state loaded: deposits=${deposits.size} results=${results.size} ranks=${ranks.size} (${USE_REDIS ? 'redis' : 'file'})`);
 }
 function saveFile() {
   try {
     const tmp = STATE_FILE + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify({ deposits: [...deposits.values()], results: Object.fromEntries(results) }));
+    fs.writeFileSync(tmp, JSON.stringify({ deposits: [...deposits.values()], results: Object.fromEntries(results), ranks: [...ranks.values()] }));
     fs.renameSync(tmp, STATE_FILE);          // 書き込み途中で落ちても壊れないよう、置き換えで保存する
   } catch (e) { console.error('state save failed', e); throw e; }
 }
@@ -280,11 +312,671 @@ function pushResults(uuid) {
   for (const ws of clients) if (ws.info && ws.info.uuid === uuid) for (const r of l) send(ws, { t: 'magic_result', ...r });
 }
 
+// ====================================================================================================================
+//  ここから: オンラインPvP / オンラインPvE協力タワー / 世界レートランキング / 世界観戦（v2 追加分）
+//  ※ 既存のトレード処理（合言葉・ランダム・マジカル交換、Mojang本人確認、Redis/ファイル保存）には手を入れていない
+// ====================================================================================================================
+
+// ------------------------------------------------------------------ 状態
+const ranks = new Map();                 // uuid -> プロフィール {uuid,name,country,rating,wins,losses,draws,streak,best,games,icon,updated}
+let rankSorted = [];                     // レート順のキャッシュ（変更があったときだけ作り直す）
+let rankDirty = true;
+const pvpQueues = new Map();             // "vanilla:1" など -> [{ws, since}]
+const battles = new Map();               // id -> バトル
+const lobbies = new Map();               // code -> PvEロビー
+const pairHistory = new Map();           // "uuidA|uuidB" -> [時刻...]（同じ2人の連戦でのレート稼ぎ防止）
+let specListJson = '';
+
+const VANILLA_NS = new Set(['minecraft', 'capturemob']);
+const ID_RE = /^[a-z0-9_.-]+:[a-z0-9_./-]+$/;
+const isId = s => typeof s === 'string' && s.length <= 100 && ID_RE.test(s);
+
+// ------------------------------------------------------------------ ランキングの保存
+function rankJson(p) { return JSON.stringify({ uuid: p.uuid, name: p.name, country: p.country, rating: p.rating, wins: p.wins, losses: p.losses, draws: p.draws, streak: p.streak, best: p.best, games: p.games, icon: p.icon, updated: p.updated }); }
+async function persistRank(...ps) {
+  if (USE_REDIS) {
+    const cmds = [];
+    for (const p of ps) { cmds.push(['SET', 'cm:rank:p:' + p.uuid, rankJson(p)]); cmds.push(['ZADD', 'cm:rank:z', String(p.rating), p.uuid]); }
+    if (cmds.length) await redisMulti(cmds);
+  } else if (STATE_FILE) saveFile();
+}
+async function loadRanks() {
+  if (USE_REDIS) {
+    const keys = await redis(['KEYS', 'cm:rank:p:*']);
+    for (let i = 0; i < keys.length; i += 100) {
+      const part = keys.slice(i, i + 100);
+      const vals = await redis(['MGET', ...part]);
+      for (const v of vals) { if (!v) continue; try { const p = JSON.parse(v); if (p && p.uuid) ranks.set(p.uuid, normRank(p)); } catch { /* 壊れた1件は飛ばす */ } }
+    }
+  }
+  rankDirty = true;
+}
+function normRank(p) {
+  return { uuid: String(p.uuid), name: String(p.name || '?').slice(0, 16), country: String(p.country || '').slice(0, 2), rating: Math.round(Number(p.rating) || RATING_START),
+    wins: p.wins | 0, losses: p.losses | 0, draws: p.draws | 0, streak: p.streak | 0, best: p.best | 0, games: p.games | 0, icon: isId(p.icon) ? p.icon : '', updated: Number(p.updated) || 0 };
+}
+function profileOf(info) {
+  let p = ranks.get(info.uuid);
+  if (!p) { p = normRank({ uuid: info.uuid, name: info.name, country: info.country, rating: RATING_START }); ranks.set(info.uuid, p); }
+  return p;
+}
+function rebuildRank() {
+  if (!rankDirty) return;
+  rankSorted = [...ranks.values()].filter(p => p.games > 0).sort((a, b) => b.rating - a.rating || b.wins - a.wins || a.updated - b.updated);
+  rankDirty = false;
+}
+function rankEntry(p, i) { return { rank: i + 1, uuid: p.uuid, name: p.name, country: p.country, rating: p.rating, streak: p.streak, wins: p.wins, losses: p.losses, icon: p.icon }; }
+function topList() { rebuildRank(); return rankSorted.slice(0, RANK_TOP).map(rankEntry); }
+function rankPayload(uuid) {
+  rebuildRank();
+  const i = rankSorted.findIndex(p => p.uuid === uuid);
+  const me = ranks.get(uuid);
+  return { t: 'rank_top', top: topList(), total: rankSorted.length, me: me ? { ...rankEntry(me, i), rank: i < 0 ? 0 : i + 1 } : null, durable: DURABLE && storageOk, at: now() };
+}
+
+// ------------------------------------------------------------------ レート計算（Elo）
+function expected(ra, rb) { return 1 / (1 + Math.pow(10, (rb - ra) / 400)); }
+function kFactor(p) { return p.games < 30 ? 40 : p.games < 100 ? 28 : 20; }
+function pairKey(a, b) { return a < b ? a + '|' + b : b + '|' + a; }
+function farmed(a, b) {
+  const k = pairKey(a, b), t = now(), l = (pairHistory.get(k) || []).filter(x => t - x < 3600 * 1000);
+  pairHistory.set(k, l);
+  return l.length >= PAIR_LIMIT_PER_HOUR;
+}
+/** winner: 0 / 1 / -1(引き分け)。返り値: 各プレイヤーの {before, after, delta, counted} */
+async function applyRating(B, winner) {
+  const out = [{ counted: false }, { counted: false }];
+  if (!B.ranked) return out;
+  const [ia, ib] = B.infos;
+  if (!RANK_ALLOW_UNVERIFIED && !(ia.verified && ib.verified)) { out[0].why = out[1].why = 'unverified'; return out; }
+  if (ia.uuid === ib.uuid) { out[0].why = out[1].why = 'self'; return out; }
+  if (farmed(ia.uuid, ib.uuid)) { out[0].why = out[1].why = 'farm'; return out; }
+  const a = profileOf(ia), b = profileOf(ib);
+  a.name = ia.name; a.country = ia.country || a.country; b.name = ib.name; b.country = ib.country || b.country;
+  if (B.icons[0]) a.icon = B.icons[0]; if (B.icons[1]) b.icon = B.icons[1];
+  const sa = winner === 0 ? 1 : winner === 1 ? 0 : 0.5;
+  const da = Math.round(kFactor(a) * (sa - expected(a.rating, b.rating)));
+  const db = Math.round(kFactor(b) * ((1 - sa) - expected(b.rating, a.rating)));
+  const ba = a.rating, bb = b.rating;
+  a.rating = Math.max(RATING_FLOOR, a.rating + da); b.rating = Math.max(RATING_FLOOR, b.rating + db);
+  a.games++; b.games++; a.updated = b.updated = now();
+  if (winner === 0) { a.wins++; b.losses++; a.streak++; b.streak = 0; }
+  else if (winner === 1) { b.wins++; a.losses++; b.streak++; a.streak = 0; }
+  else { a.draws++; b.draws++; a.streak = b.streak = 0; }
+  a.best = Math.max(a.best, a.streak); b.best = Math.max(b.best, b.streak);
+  rankDirty = true;
+  const hist = pairHistory.get(pairKey(ia.uuid, ib.uuid)) || []; hist.push(now()); pairHistory.set(pairKey(ia.uuid, ib.uuid), hist);
+  out[0] = { counted: true, before: ba, after: a.rating, delta: a.rating - ba, streak: a.streak };
+  out[1] = { counted: true, before: bb, after: b.rating, delta: b.rating - bb, streak: b.streak };
+  try { await persistRank(a, b); } catch (e) { console.error('persist rank failed', e); }
+  return out;
+}
+
+// ------------------------------------------------------------------ 人数表示（presence）
+function presence() {
+  let online = 0; for (const ws of clients) if (ws.info) online++;
+  let pvpWait = 0; for (const q of pvpQueues.values()) pvpWait += q.length;
+  let pveWait = 0; for (const L of lobbies.values()) if (L.state === 'open') pveWait += L.members.length;
+  let inBattle = 0; for (const B of battles.values()) if (B.phase === 'battle') inBattle++;
+  return { t: 'presence', online, pvpWait, pveWait, battles: inBattle, lobbies: lobbies.size };
+}
+function broadcastPresence() {
+  const p = presence();
+  for (const ws of clients) if (ws.info && ws.wantPresence) send(ws, p);
+}
+
+// ------------------------------------------------------------------ 共通MODの計算
+/** 全員のエンティティID一覧の積集合（全員に存在するIDだけ） */
+function intersect(sets) {
+  if (!sets.length) return [];
+  let base = [...sets[0]];
+  for (let i = 1; i < sets.length; i++) base = base.filter(x => sets[i].has(x));
+  return base;
+}
+const vanillaOnly = ids => ids.filter(id => VANILLA_NS.has(id.split(':')[0]));
+
+// ------------------------------------------------------------------ オンラインPvP: 待機列・マッチング
+const pvpKey = (rule, size) => rule + ':' + size;
+function dequeuePvp(ws) {
+  if (!ws.pvpQ) return;
+  const q = pvpQueues.get(ws.pvpQ);
+  if (q) { const i = q.findIndex(e => e.ws === ws); if (i >= 0) q.splice(i, 1); }
+  ws.pvpQ = null;
+}
+function ratingOf(info) { const p = ranks.get(info.uuid); return p ? p.rating : RATING_START; }
+function tryMatch(key) {
+  const q = pvpQueues.get(key); if (!q || q.length < 2) return;
+  const t = now();
+  const alive = q.filter(e => e.ws.readyState === 1);
+  q.length = 0; q.push(...alive);
+  let again = true;
+  while (again) {
+    again = false;
+    let best = null;
+    for (let i = 0; i < q.length; i++) for (let j = i + 1; j < q.length; j++) {
+      const a = q[i], b = q[j];
+      if (!ALLOW_SELF && a.ws.info.uuid === b.ws.info.uuid) continue;
+      const diff = Math.abs(ratingOf(a.ws.info) - ratingOf(b.ws.info));
+      const wait = Math.max(t - a.since, t - b.since);
+      const window = 120 + Math.floor(wait / 5000) * 40;          // 待つほど許容レート差が広がる
+      if (diff <= window && (!best || diff < best.diff)) best = { i, j, diff };
+    }
+    if (best) {
+      const [a, b] = [q[best.i], q[best.j]];
+      q.splice(best.j, 1); q.splice(best.i, 1);
+      a.ws.pvpQ = null; b.ws.pvpQ = null;
+      startBattle(key, a.ws, b.ws, a.icon, b.icon);
+      again = true;
+    }
+  }
+}
+function startBattle(key, wa, wb, ia, ib) {
+  const [rule, sz] = key.split(':'); const size = parseInt(sz, 10);
+  const common = intersect([wa.info.mods, wb.info.mods]);
+  const allowed = rule === 'vanilla' ? vanillaOnly(common) : common;
+  const id = 'b' + crypto.randomBytes(6).toString('hex');
+  const B = {
+    id, rule, size, ranked: true, phase: 'party', players: [wa, wb], infos: [wa.info, wb.info], icons: [ia || '', ib || ''],
+    allowed: new Set(allowed), parties: [null, null], need: [0, 0], picks: [null, null], locked: [false, false], deadline: 0,
+    specs: new Set(), last: [null, null], seq: [0, 0], ko: [new Set(), new Set()], created: now(), startedAt: 0, timer: null, ended: false, lead: -1, lastSync: [0, 0]
+  };
+  battles.set(id, B);
+  wa.battle = B; wb.battle = B; wa.side = 0; wb.side = 1;
+  console.log(`pvp matched(${rule}/${size}): ${wa.info.name}(${ratingOf(wa.info)}) <-> ${wb.info.name}(${ratingOf(wb.info)}) allowed=${allowed.length}`);
+  for (let i = 0; i < 2; i++) {
+    send(B.players[i], { t: 'pvp_matched', battle: id, rule, size, ranked: B.ranked, you: i, partner: pubPlayer(B.infos[1 - i]), allowed, partyMs: PARTY_MS });
+  }
+  B.timer = setTimeout(() => { if (B.phase === 'party') abortBattle(B, 'party_timeout'); }, PARTY_MS);
+}
+function pubPlayer(info) { return { uuid: info.uuid, name: info.name, country: info.country, verified: info.verified, rating: ratingOf(info), streak: (ranks.get(info.uuid) || {}).streak | 0, icon: (ranks.get(info.uuid) || {}).icon || '' }; }
+
+function cleanParty(B, arr) {
+  if (!Array.isArray(arr) || arr.length === 0 || arr.length > 6) return null;
+  const out = [], seen = new Set();
+  for (const s of arr) {
+    if (!s || !Number.isInteger(s.slot) || s.slot < 0 || s.slot > 63 || seen.has(s.slot) || !isId(s.type)) return null;
+    seen.add(s.slot);
+    out.push({ slot: s.slot, type: s.type, name: String(s.name || '').replace(/[\u0000-\u001f]/g, '').slice(0, 32), level: Math.max(1, Math.min(999, s.level | 0 || 1)), boss: !!s.boss, shiny: !!s.shiny, ok: B.allowed.has(s.type) });
+  }
+  return out;
+}
+function onPvpParty(ws, m) {
+  const B = ws.battle; if (!B || B.phase !== 'party' || B.parties[ws.side]) return;
+  const party = cleanParty(B, m.party);
+  if (!party) return send(ws, { t: 'error', msg: 'invalid_party' });
+  B.parties[ws.side] = party;
+  B.need[ws.side] = Math.min(B.size, party.filter(p => p.ok).length);
+  if (!B.parties[0] || !B.parties[1]) return;
+  if (B.need[0] === 0 || B.need[1] === 0) return abortBattle(B, 'no_eligible');
+  clearTimeout(B.timer);
+  B.phase = 'preview'; B.deadline = now() + PICK_MS;
+  for (let i = 0; i < 2; i++) send(B.players[i], { t: 'pvp_preview', battle: B.id, opp: B.parties[1 - i], need: B.need[i], oppNeed: B.need[1 - i], deadlineMs: PICK_MS });
+  B.timer = setTimeout(() => forcePicks(B), PICK_MS + 300);
+}
+function slotForBattle(s) {
+  if (!s || typeof s.id !== 'string' || s.id.length > 64 || !isId(s.type) || typeof s.nbt !== 'string' || !s.nbt.length || s.nbt.length > PVP_MAX_NBT) return null;
+  return { id: s.id, type: s.type, name: String(s.name || '').slice(0, 64), nbt: s.nbt, info: (s.info && typeof s.info === 'object') ? s.info : {} };
+}
+function onPvpPick(ws, m) {
+  const B = ws.battle; if (!B || B.phase !== 'preview' || B.locked[ws.side]) return;
+  const i = ws.side, party = B.parties[i];
+  const order = Array.isArray(m.order) ? m.order : [], slots = Array.isArray(m.slots) ? m.slots : [];
+  if (order.length !== B.need[i] || slots.length !== order.length || new Set(order).size !== order.length) return send(ws, { t: 'error', msg: 'invalid_pick' });
+  const picks = [];
+  for (let k = 0; k < order.length; k++) {
+    const p = party.find(x => x.slot === order[k]), s = slotForBattle(slots[k]);
+    if (!p || !p.ok || !s || s.type !== p.type) return send(ws, { t: 'error', msg: 'invalid_pick' });
+    picks.push({ slot: p.slot, ...s });
+  }
+  B.picks[i] = picks; B.locked[i] = true;
+  send(B.players[1 - i], { t: 'pvp_opp_locked' });
+  send(ws, { t: 'pvp_pick_ok' });
+  if (B.locked[0] && B.locked[1]) revealBattle(B);
+}
+/** 時間切れ: まだ選んでいない側は、パーティ順に出せるものから自動で選ぶ（スロットの中身は選出時に送られないので、クライアントに自動選出を依頼） */
+function forcePicks(B) {
+  if (B.phase !== 'preview') return;
+  for (let i = 0; i < 2; i++) if (!B.locked[i]) send(B.players[i], { t: 'pvp_auto_pick', need: B.need[i] });
+  B.timer = setTimeout(() => {
+    if (B.phase !== 'preview') return;
+    // それでも届かなかった側は不戦敗扱い（無効試合にして、ロックした側にはレート変動なし）
+    abortBattle(B, 'pick_timeout');
+  }, AUTO_PICK_GRACE_MS);
+}
+function revealBattle(B) {
+  clearTimeout(B.timer);
+  B.phase = 'battle'; B.startedAt = now() + START_DELAY_MS;
+  const seed = crypto.randomBytes(4).readInt32BE(0);
+  for (let i = 0; i < 2; i++) {
+    send(B.players[i], { t: 'pvp_battle', battle: B.id, you: i, rule: B.rule, size: B.size, ranked: B.ranked, seed, startInMs: START_DELAY_MS, opp: B.picks[1 - i], players: [pubPlayer(B.infos[0]), pubPlayer(B.infos[1])] });
+  }
+  B.timer = setTimeout(() => timeoutBattle(B), START_DELAY_MS + BATTLE_MAX_MS);
+  commentary(B, 'start', [B.infos[0].name, B.infos[1].name]);
+  pushSpecList();
+}
+function commentary(B, key, args) {
+  const m = { t: 'commentary', battle: B.id, key, args: args || [] };
+  for (const w of B.players) send(w, m);
+  for (const w of B.specs) send(w, m);
+}
+function forwardSpec(B, obj) { for (const w of B.specs) send(w, obj); }
+function allowRate(ws, key, minMs) {
+  const t = now(); ws.rl = ws.rl || {};
+  if (ws.rl[key] && t - ws.rl[key] < minMs) return false;
+  ws.rl[key] = t; return true;
+}
+function onPvpSync(ws, m) {
+  const B = ws.battle; if (!B || B.phase !== 'battle' || B.ended) return;
+  if (!allowRate(ws, 'sync', 70)) return;                                           // 約14回/秒まで
+  const d = m.d; if (!d || typeof d !== 'object') return;
+  const s = JSON.stringify(d); if (s.length > SYNC_MAX_CHARS) return;
+  B.last[ws.side] = d;
+  send(B.players[1 - ws.side], { t: 'pvp_sync', side: ws.side, d });
+  if (B.specs.size) forwardSpec(B, { t: 'spec_sync', battle: B.id, side: ws.side, d });
+}
+function onPvpHit(ws, m) {                                                         // 攻撃した側が、相手のMobへ与えたダメージを相手へ知らせる
+  const B = ws.battle; if (!B || B.phase !== 'battle' || B.ended) return;
+  if (!allowRate(ws, 'hit', 25)) return;
+  const amount = Number(m.amount); if (!(amount > 0) || amount > 5000) return;
+  const idx = m.idx | 0; if (idx < 0 || idx >= (B.picks[1 - ws.side] || []).length) return;
+  send(B.players[1 - ws.side], { t: 'pvp_hit', idx, amount, src: m.src | 0, kind: String(m.kind || '').slice(0, 24) });
+  if (B.specs.size) forwardSpec(B, { t: 'spec_hit', battle: B.id, side: 1 - ws.side, idx, amount });
+}
+function onPvpEvent(ws, m) {
+  const B = ws.battle; if (!B || B.phase !== 'battle' || B.ended) return;
+  const i = ws.side, k = String(m.k || ''), idx = m.idx | 0, mine = B.picks[i] || [];
+  if (idx < 0 || idx >= mine.length) return;
+  if (k === 'ko') {
+    if (B.ko[i].has(idx)) return;
+    B.ko[i].add(idx);
+    const ev = { t: 'pvp_event', side: i, k: 'ko', idx };
+    send(B.players[1 - i], ev); forwardSpec(B, { ...ev, t: 'spec_event', battle: B.id });
+    const left = mine.length - B.ko[i].size;
+    commentary(B, left === 0 ? 'wipe' : left === 1 ? 'last_mob' : 'ko', [B.infos[i].name, mine[idx].name || mine[idx].type, String(left)]);
+    const lead = B.ko[0].size < B.ko[1].size ? 0 : B.ko[0].size > B.ko[1].size ? 1 : -1;
+    if (lead !== B.lead && lead >= 0 && B.lead >= 0 && B.lead !== lead) commentary(B, 'comeback', [B.infos[lead].name]);
+    B.lead = lead;
+    if (left === 0) endBattle(B, 1 - i, 'wipe');
+  } else if (k === 'send') {
+    const ev = { t: 'pvp_event', side: i, k: 'send', idx };
+    send(B.players[1 - i], ev); forwardSpec(B, { ...ev, t: 'spec_event', battle: B.id });
+    commentary(B, 'send', [B.infos[i].name, mine[idx].name || mine[idx].type]);
+  } else if (k === 'awaken' || k === 'skill') {
+    const ev = { t: 'pvp_event', side: i, k, idx, skill: String(m.skill || '').slice(0, 32) };
+    send(B.players[1 - i], ev); forwardSpec(B, { ...ev, t: 'spec_event', battle: B.id });
+    commentary(B, k, [B.infos[i].name, mine[idx].name || mine[idx].type, String(m.skill || '').slice(0, 32)]);
+  }
+}
+function teamHp(B, i) { const d = B.last[i]; return d && typeof d.hpf === 'number' ? d.hpf : 0; }
+function timeoutBattle(B) {
+  if (B.phase !== 'battle' || B.ended) return;
+  const a = B.size - B.ko[0].size, b = B.size - B.ko[1].size;       // 生き残りの数 → 同数ならチーム残りHP割合
+  let w = a > b ? 0 : b > a ? 1 : (teamHp(B, 0) > teamHp(B, 1) + 0.02 ? 0 : teamHp(B, 1) > teamHp(B, 0) + 0.02 ? 1 : -1);
+  endBattle(B, w, 'time');
+}
+async function endBattle(B, winner, reason) {
+  if (B.ended) return; B.ended = true; clearTimeout(B.timer);
+  B.phase = 'ended';
+  let r = [{ counted: false }, { counted: false }];
+  try { r = await applyRating(B, winner); } catch (e) { console.error('rating failed', e); }
+  console.log(`pvp end: ${B.infos[0].name} vs ${B.infos[1].name} winner=${winner} reason=${reason} rating=${r.map(x => x.delta)}`);
+  for (let i = 0; i < 2; i++) send(B.players[i], { t: 'pvp_end', battle: B.id, winner, you: i, reason, rating: r[i] });
+  forwardSpec(B, { t: 'spec_end', battle: B.id, winner, reason, rating: r });
+  for (const w of B.specs) w.spec = null;
+  for (const w of B.players) if (w && w.battle === B) w.battle = null;
+  B.specs.clear(); battles.delete(B.id); pushSpecList();
+}
+function abortBattle(B, reason) {
+  if (B.ended) return; B.ended = true; clearTimeout(B.timer);
+  for (const w of B.players) { if (w) { send(w, { t: 'pvp_abort', battle: B.id, reason }); if (w.battle === B) w.battle = null; } }
+  for (const w of B.specs) { send(w, { t: 'spec_end', battle: B.id, winner: -1, reason, rating: [{}, {}] }); w.spec = null; }
+  B.specs.clear(); battles.delete(B.id); pushSpecList();
+}
+function onPlayerGone(ws) {                                                         // 切断・退出
+  dequeuePvp(ws);
+  const B = ws.battle;
+  if (B && !B.ended) {
+    ws.battle = null;
+    if (B.phase === 'battle') endBattle(B, 1 - ws.side, 'forfeit');
+    else abortBattle(B, 'partner_left');
+  }
+  if (ws.spec) { ws.spec.specs.delete(ws); ws.spec = null; pushSpecList(); }
+  leaveLobby(ws, true);
+}
+
+// ------------------------------------------------------------------ 世界観戦
+function specList() {
+  const rooms = [];
+  for (const B of battles.values()) {
+    if (B.phase !== 'battle') continue;
+    const mk = i => { const p = pubPlayer(B.infos[i]); return { name: p.name, country: p.country, rating: p.rating, icon: B.icons[i] || (B.picks[i] && B.picks[i][0] ? B.picks[i][0].type : '') }; };
+    rooms.push({ id: B.id, rule: B.rule, size: B.size, ranked: B.ranked, a: mk(0), b: mk(1), specs: B.specs.size, elapsed: Math.max(0, Math.round((now() - B.startedAt) / 1000)), ko: [B.ko[0].size, B.ko[1].size] });
+  }
+  rooms.sort((x, y) => (y.a.rating + y.b.rating) - (x.a.rating + x.b.rating));
+  return rooms.slice(0, 100);
+}
+function pushSpecList(force) {
+  const msg = { t: 'spec_list', rooms: specList() };
+  const j = JSON.stringify(msg.rooms.map(r => ({ ...r, elapsed: 0 })));
+  if (!force && j === specListJson) return;
+  specListJson = j;
+  for (const ws of clients) if (ws.info && ws.wantSpec) send(ws, msg);
+}
+function onSpecJoin(ws, m) {
+  const B = battles.get(String(m.id || ''));
+  if (!B || B.phase !== 'battle' || B.ended) return send(ws, { t: 'error', msg: 'spec_gone' });
+  if (ws.battle) return send(ws, { t: 'error', msg: 'spec_busy' });
+  if (B.players.includes(ws)) return;
+  if (B.specs.size >= SPEC_MAX) return send(ws, { t: 'error', msg: 'spec_full' });
+  if (ws.spec) { ws.spec.specs.delete(ws); }
+  dequeuePvp(ws); leaveLobby(ws, true);
+  ws.spec = B; B.specs.add(ws);
+  send(ws, { t: 'spec_joined', battle: B.id, rule: B.rule, size: B.size, ranked: B.ranked, players: [pubPlayer(B.infos[0]), pubPlayer(B.infos[1])], picks: B.picks, ko: [[...B.ko[0]], [...B.ko[1]]], last: B.last, startedAgoMs: Math.max(0, now() - B.startedAt) });
+  commentary(B, 'join', [B.specs.size.toString()]);
+  pushSpecList();
+}
+function onSpecLeave(ws) { if (ws.spec) { ws.spec.specs.delete(ws); ws.spec = null; pushSpecList(); } }
+function onSpecCheer(ws, m) {
+  const B = ws.spec; if (!B || B.ended || !allowRate(ws, 'cheer', 1200)) return;
+  const side = m.side === 1 ? 1 : 0, kind = Math.max(0, Math.min(5, m.kind | 0));
+  const msg = { t: 'cheer', battle: B.id, from: ws.info.name, side, kind };
+  for (const w of B.players) send(w, msg);
+  for (const w of B.specs) send(w, msg);
+}
+
+// ------------------------------------------------------------------ オンラインPvE協力タワー
+const PVE_MODES = new Set(['normal10', 'normal20', 'endless', 'rush']);
+function lobbyView(L) {
+  return {
+    code: L.code, mode: L.mode, max: L.max, isPublic: L.isPublic, state: L.state, host: L.host,
+    members: L.members.map(w => ({ uuid: w.info.uuid, name: w.info.name, country: w.info.country, verified: w.info.verified, host: w.info.uuid === L.host, ready: L.ready.has(w.info.uuid),
+      picks: (L.picks.get(w.info.uuid) || []).map(s => ({ type: s.type, name: s.name })), party: L.parties.get(w.info.uuid) || [] }))
+  };
+}
+function pushLobby(L) { const v = { t: 'pve_lobby', lobby: lobbyView(L) }; for (const w of L.members) send(w, v); }
+function newLobbyCode() { let c; do { c = 'P' + String(Math.floor(100000 + Math.random() * 900000)); } while (lobbies.has(c)); return c; }
+function createLobby(ws, mode, max, isPublic) {
+  leaveLobby(ws, true); dequeuePvp(ws);
+  const L = { code: newLobbyCode(), host: ws.info.uuid, members: [ws], mode: PVE_MODES.has(mode) ? mode : 'normal10', max: Math.max(2, Math.min(PVE_MAX_PLAYERS, max | 0 || 4)), isPublic: !!isPublic,
+    state: 'open', created: now(), ready: new Set(), picks: new Map(), parties: new Map(), common: [], seed: 0, progress: new Map(), cleared: new Map(), downed: new Set(), floor: 1, over: new Set(), timer: null };
+  lobbies.set(L.code, L); ws.lobby = L;
+  return L;
+}
+function joinLobby(ws, L) {
+  if (L.state !== 'open') return send(ws, { t: 'error', msg: 'pve_started' });
+  if (L.members.length >= L.max) return send(ws, { t: 'error', msg: 'pve_full' });
+  if (L.members.includes(ws)) return;
+  leaveLobby(ws, true); dequeuePvp(ws); onSpecLeave(ws);
+  L.members.push(ws); ws.lobby = L;
+  pushLobby(L);
+}
+function leaveLobby(ws, silent) {
+  const L = ws.lobby; if (!L) return;
+  ws.lobby = null;
+  const i = L.members.indexOf(ws); if (i >= 0) L.members.splice(i, 1);
+  const u = ws.info && ws.info.uuid;
+  L.ready.delete(u); L.picks.delete(u); L.parties.delete(u);
+  if (!silent) send(ws, { t: 'pve_left' });
+  if (L.members.length === 0) { clearTimeout(L.timer); lobbies.delete(L.code); return; }
+  if (L.host === u) L.host = L.members[0].info.uuid;
+  if (L.state === 'planning') { L.state = 'open'; clearTimeout(L.timer); }
+  if (L.state === 'open') pushLobby(L);
+  else { for (const w of L.members) send(w, { t: 'pve_member_left', uuid: u, name: ws.info ? ws.info.name : '' }); L.downed.add(u); checkBarrier(L); if (L.members.length < 1) lobbies.delete(L.code); }
+}
+function cleanPveSlot(s) { return slotForBattle(s); }
+function onPve(ws, m) {
+  switch (m.t) {
+    case 'pve_create': { const L = createLobby(ws, m.mode, m.max, m.isPublic); send(ws, { t: 'pve_created', lobby: lobbyView(L) }); pushPresenceSoon(); return; }
+    case 'pve_join': {
+      const L = lobbies.get(String(m.code || '').toUpperCase());
+      if (!L) return send(ws, { t: 'error', msg: 'pve_not_found' });
+      joinLobby(ws, L); pushPresenceSoon(); return;
+    }
+    case 'pve_quick': {
+      const mode = PVE_MODES.has(m.mode) ? m.mode : null;
+      let L = [...lobbies.values()].filter(x => x.state === 'open' && x.isPublic && x.members.length < x.max && (!mode || x.mode === mode))
+        .sort((a, b) => b.members.length - a.members.length)[0];
+      if (L) joinLobby(ws, L);
+      else { L = createLobby(ws, mode || 'normal10', 4, true); send(ws, { t: 'pve_created', lobby: lobbyView(L) }); }
+      pushPresenceSoon(); return;
+    }
+    case 'pve_leave': leaveLobby(ws, false); pushPresenceSoon(); return;
+    default: break;
+  }
+  const L = ws.lobby; if (!L) return send(ws, { t: 'error', msg: 'pve_none' });
+  const u = ws.info.uuid, host = L.host === u;
+  switch (m.t) {
+    case 'pve_set': {
+      if (!host || L.state !== 'open') return;
+      if (PVE_MODES.has(m.mode)) L.mode = m.mode;
+      if (Number.isInteger(m.max)) L.max = Math.max(Math.max(2, L.members.length), Math.min(PVE_MAX_PLAYERS, m.max));
+      if (typeof m.isPublic === 'boolean') L.isPublic = m.isPublic;
+      pushLobby(L); pushPresenceSoon(); return;
+    }
+    case 'pve_party': {
+      if (L.state !== 'open' || !Array.isArray(m.party) || m.party.length > 6) return;
+      const party = [];
+      for (const s of m.party) if (s && isId(s.type)) party.push({ slot: s.slot | 0, type: s.type, name: String(s.name || '').slice(0, 32), level: Math.max(1, Math.min(999, s.level | 0 || 1)) });
+      L.parties.set(u, party); pushLobby(L); return;
+    }
+    case 'pve_pick': {
+      if (L.state !== 'open') return;
+      const slots = Array.isArray(m.slots) ? m.slots.map(cleanPveSlot) : [];
+      if (slots.length < 1 || slots.length > PVE_MAX_PICKS || slots.some(s => !s) || new Set(slots.map(s => s.id)).size !== slots.length) return send(ws, { t: 'error', msg: 'invalid_pick' });
+      L.picks.set(u, slots); L.ready.delete(u); pushLobby(L); return;
+    }
+    case 'pve_ready': {
+      if (L.state !== 'open') return;
+      if (m.v && !(L.picks.get(u) || []).length) return send(ws, { t: 'error', msg: 'pve_no_pick' });
+      if (m.v) L.ready.add(u); else L.ready.delete(u);
+      pushLobby(L); return;
+    }
+    case 'pve_kick': {
+      if (!host || L.state !== 'open') return;
+      const t = L.members.find(w => w.info.uuid === String(m.uuid || '') && w !== ws);
+      if (t) { send(t, { t: 'pve_kicked' }); leaveLobby(t, true); pushLobby(L); pushPresenceSoon(); }
+      return;
+    }
+    case 'pve_start': {
+      if (!host || L.state !== 'open') return;
+      if (L.members.length < 2) return send(ws, { t: 'error', msg: 'pve_need_two' });
+      const notReady = L.members.filter(w => !L.ready.has(w.info.uuid)).map(w => w.info.name);
+      if (notReady.length) return send(ws, { t: 'error', msg: 'pve_not_ready', who: notReady });
+      L.state = 'planning';
+      L.common = intersect(L.members.map(w => w.info.mods));
+      L.commonSet = new Set(L.common);
+      const n = L.members.length;
+      L.scale = { players: n, hpMult: round2(1 + PVE_HP_PER_PLAYER * (n - 1)), countMult: round2(1 + PVE_COUNT_PER_PLAYER * (n - 1)) };
+      L.seed = crypto.randomBytes(4).readInt32BE(0);
+      // 敵・ボスの抽選はホストのクライアントが「共通MODのIDだけ」から行い、サーバーが全員の共通MODに入っているか検証してから全員へ配る
+      send(ws, { t: 'pve_plan_request', code: L.code, mode: L.mode, common: L.common, scale: L.scale, seed: L.seed });
+      for (const w of L.members) if (w !== ws) send(w, { t: 'pve_planning' });
+      L.timer = setTimeout(() => { if (L.state === 'planning') { L.state = 'open'; pushLobby(L); for (const w of L.members) send(w, { t: 'error', msg: 'pve_plan_timeout' }); } }, PLAN_TIMEOUT_MS);
+      pushPresenceSoon(); return;
+    }
+    case 'pve_plan': {
+      if (!host || L.state !== 'planning') return;
+      const plan = m.plan;
+      if (!validPlan(L, plan)) { L.state = 'open'; clearTimeout(L.timer); pushLobby(L); return send(ws, { t: 'error', msg: 'pve_plan_invalid' }); }
+      clearTimeout(L.timer);
+      L.state = 'running'; L.plan = plan; L.floor = 1; L.startedAt = now();
+      const members = L.members.map(w => ({ uuid: w.info.uuid, name: w.info.name, country: w.info.country, picks: L.picks.get(w.info.uuid) || [] }));
+      console.log(`pve start: ${L.code} mode=${L.mode} players=${members.length} common=${L.common.length}`);
+      for (const w of L.members) send(w, { t: 'pve_go', code: L.code, mode: L.mode, seed: L.seed, scale: L.scale, plan, members, common: L.common, host: L.host, startInMs: START_DELAY_MS });
+      pushPresenceSoon(); return;
+    }
+    case 'pve_progress': {
+      if (L.state !== 'running' || !allowRate(ws, 'pveprog', 400)) return;
+      const d = { floor: m.floor | 0, hpf: Math.max(0, Math.min(1, Number(m.hpf) || 0)), alive: m.alive | 0 };
+      L.progress.set(u, d);
+      for (const w of L.members) if (w !== ws) send(w, { t: 'pve_progress', uuid: u, ...d });
+      return;
+    }
+    case 'pve_sync': {
+      if (L.state !== 'running' || !allowRate(ws, 'pvesync', 80)) return;
+      const d = m.d; if (!d || typeof d !== 'object' || JSON.stringify(d).length > SYNC_MAX_CHARS) return;
+      for (const w of L.members) if (w !== ws) send(w, { t: 'pve_sync', uuid: u, d });
+      return;
+    }
+    case 'pve_clear': {                                                            // この階を突破した（全員が揃うまで次の階へ進まない）
+      if (L.state !== 'running') return;
+      const f = m.floor | 0; if (f !== L.floor) return;
+      L.cleared.set(u, f); checkBarrier(L);
+      for (const w of L.members) if (w !== ws) send(w, { t: 'pve_mate_clear', uuid: u, name: ws.info.name, floor: f });
+      return;
+    }
+    case 'pve_down': {                                                             // 全滅した（その人は待たない）
+      if (L.state !== 'running') return;
+      L.downed.add(u);
+      for (const w of L.members) if (w !== ws) send(w, { t: 'pve_mate_down', uuid: u, name: ws.info.name, floor: L.floor });
+      checkBarrier(L); return;
+    }
+    case 'pve_finish': {
+      if (L.state !== 'running') return;
+      L.over.add(u);
+      if (L.members.every(w => L.over.has(w.info.uuid) || L.downed.has(w.info.uuid)) && L.over.size > 0) endLobby(L, String(m.result || 'fail'), m.floor | 0);
+      return;
+    }
+    default: return;
+  }
+}
+const round2 = x => Math.round(x * 100) / 100;
+function validPlan(L, plan) {
+  if (!plan || typeof plan !== 'object' || !Array.isArray(plan.floors) || plan.floors.length < 1 || plan.floors.length > PVE_MAX_FLOORS) return false;
+  let total = 0;
+  for (const f of plan.floors) {
+    if (!f || !Array.isArray(f.enemies) || f.enemies.length > 24) return false;
+    for (const e of f.enemies) { if (!e || !isId(e.type) || !L.commonSet.has(e.type) || !(e.count >= 1 && e.count <= 64)) return false; total += 1; }
+    if (f.boss != null && (!isId(f.boss.type) || !L.commonSet.has(f.boss.type))) return false;     // ボスも全員の共通MOD（＋バニラ）から
+  }
+  return total < 5000 && JSON.stringify(plan).length < 200000;
+}
+function checkBarrier(L) {
+  if (L.state !== 'running') return;
+  const active = L.members.filter(w => !L.downed.has(w.info.uuid));
+  if (active.length === 0) { endLobby(L, 'fail', L.floor); return; }
+  if (active.every(w => L.cleared.get(w.info.uuid) === L.floor)) {
+    L.floor++; L.cleared.clear();
+    for (const w of L.members) send(w, { t: 'pve_next', floor: L.floor });
+  }
+}
+function endLobby(L, result, floor) {
+  if (L.state === 'over') return; L.state = 'over'; clearTimeout(L.timer);
+  for (const w of L.members) { send(w, { t: 'pve_over', result, floor: floor || L.floor }); w.lobby = null; }
+  lobbies.delete(L.code); pushPresenceSoon();
+}
+let presenceTimer = null;
+function pushPresenceSoon() { if (presenceTimer) return; presenceTimer = setTimeout(() => { presenceTimer = null; broadcastPresence(); }, 400); }
+
+
+// ------------------------------------------------------------------ リアルタイム高速リレー（SYNC_FRAME / HIT_EVENT / BOSS_SYNC / RAID_DAMAGE）
+const RT_TYPES = new Set(['sync_frame', 'hit_event', 'boss_sync', 'raid_damage']);
+function dmgBudget(ws, amount, cap) {
+  const t = now();
+  if (!ws.dmgWin || t - ws.dmgWin.t > 1000) ws.dmgWin = { t, sum: 0 };
+  ws.dmgWin.sum += amount;
+  return ws.dmgWin.sum <= cap;
+}
+const num = (v, lim) => Math.max(-lim, Math.min(lim, Number(v) || 0));
+/** プレイヤー・相棒Mobの状態フレーム。PvP: 相手＋観戦者へ / PvE: 同じロビーの他の全員へ。中身は検証せず（サイズ・頻度のみ）そのまま転送する */
+function onSyncFrame(ws, m) {
+  const f = m.f; if (!f || typeof f !== 'object') return;
+  if (!allowRate(ws, 'frame', FRAME_MIN_MS)) return;
+  if (JSON.stringify(f).length > FRAME_MAX_CHARS) return;
+  const B = ws.battle;
+  if (B && B.phase === 'battle' && !B.ended) {
+    if (typeof f.hpf === 'number') B.last[ws.side] = { hpf: f.hpf };         // 時間切れの判定用
+    const seq = ++B.seq[ws.side], ts = now();
+    send(B.players[1 - ws.side], { t: 'sync_frame', side: ws.side, seq, ts, f });
+    if (B.specs.size) forwardSpec(B, { t: 'spec_frame', battle: B.id, side: ws.side, seq, ts, f });
+    return;
+  }
+  const L = ws.lobby;
+  if (L && L.state === 'running') {
+    const seq = ++ws.seq, ts = now();
+    for (const w of L.members) if (w !== ws) send(w, { t: 'sync_frame', uuid: ws.info.uuid, seq, ts, f });
+  }
+}
+/** PvP: 自分のMobが相手のプロキシに当てた攻撃。守る側（相手）のワールドの本物のMobへダメージ・ノックバック・エフェクトを適用させる */
+function onHitEvent(ws, m) {
+  const B = ws.battle; if (!B || B.phase !== 'battle' || B.ended) return;
+  if (!allowRate(ws, 'hit', 8)) return;
+  const dmg = Number(m.dmg); if (!(dmg > 0) || dmg > HIT_MAX) return;
+  const idx = m.idx | 0, atk = m.atk | 0;
+  if (idx < 0 || idx >= (B.picks[1 - ws.side] || []).length) return;
+  if (!dmgBudget(ws, dmg, HIT_BUDGET_PER_SEC)) { ws.cheat++; return; }
+  const kb = Array.isArray(m.kb) ? [num(m.kb[0], 4), num(m.kb[1], 4), num(m.kb[2], 4)] : [0, 0, 0];
+  const out = { idx, dmg, atk: atk < 0 ? -1 : atk, skill: String(m.skill || '').slice(0, 32), kb, fx: Math.max(0, Math.min(8, m.fx | 0)), id: m.id | 0 };
+  send(B.players[1 - ws.side], { t: 'hit_event', ...out });
+  if (B.specs.size) forwardSpec(B, { t: 'spec_hit_event', battle: B.id, side: 1 - ws.side, idx, dmg, fx: out.fx, skill: out.skill });
+}
+/** PvE（ホスト権威）: ホストのボスの状態を、他の全員へ */
+function onBossSync(ws, m) {
+  const L = ws.lobby; if (!L || L.state !== 'running' || L.host !== ws.info.uuid) return;
+  if (!allowRate(ws, 'boss', FRAME_MIN_MS)) return;
+  const b = m.b; if (!b || typeof b !== 'object' || JSON.stringify(b).length > 2000) return;
+  const seq = ++ws.seq, ts = now();
+  for (const w of L.members) if (w !== ws) send(w, { t: 'boss_sync', seq, ts, b });
+}
+/** PvE: ゲストがプロキシのボスに与えたダメージを、ホストへ（ホストのボス総HPに合算される） */
+function onRaidDamage(ws, m) {
+  const L = ws.lobby; if (!L || L.state !== 'running' || L.host === ws.info.uuid) return;
+  const amount = Number(m.amount); if (!(amount > 0) || amount > 3000) return;
+  if (!allowRate(ws, 'raid', 8)) return;
+  if (!dmgBudget(ws, amount, RAID_BUDGET_PER_SEC)) { ws.cheat++; return; }
+  const host = L.members.find(w => w.info.uuid === L.host); if (!host) return;
+  send(host, { t: 'raid_damage', uuid: ws.info.uuid, name: ws.info.name, amount, skill: String(m.skill || '').slice(0, 32), id: m.id | 0 });
+}
+
+// ------------------------------------------------------------------ オンライン機能のメッセージ入口
+async function handleOnline(ws, m) {
+  const t = String(m.t || '');
+  if (!t.startsWith('pvp_') && !t.startsWith('pve_') && !t.startsWith('spec_') && !t.startsWith('rank_') && !RT_TYPES.has(t) && t !== 'presence_sub' && t !== 'set_icon') return;
+  if (!ws.info.proto || ws.info.proto < 2) return send(ws, { t: 'error', msg: 'old_client' });
+  switch (t) {
+    case 'presence_sub': ws.wantPresence = !!m.v; if (m.v) send(ws, presence()); return;
+    case 'set_icon': { if (isId(m.icon)) { const p = profileOf(ws.info); p.icon = m.icon; } return; }
+    case 'rank_get': return send(ws, rankPayload(ws.info.uuid));
+    case 'pvp_queue': {
+      if (ws.battle || ws.spec) return send(ws, { t: 'error', msg: 'busy' });
+      const rule = m.rule === 'vanilla' ? 'vanilla' : 'all', size = m.size === 3 ? 3 : 1;
+      leaveRoom(ws); dropFromQueue(ws); dequeuePvp(ws); leaveLobby(ws, true);
+      const key = pvpKey(rule, size);
+      if (!pvpQueues.has(key)) pvpQueues.set(key, []);
+      const icon = isId(m.icon) ? m.icon : '';
+      if (icon) profileOf(ws.info).icon = icon;
+      pvpQueues.get(key).push({ ws, since: now(), icon });
+      ws.pvpQ = key;
+      send(ws, { t: 'pvp_queued', rule, size, rating: ratingOf(ws.info) });
+      tryMatch(key); pushPresenceSoon(); return;
+    }
+    case 'pvp_cancel': { dequeuePvp(ws); send(ws, { t: 'pvp_cancelled' }); pushPresenceSoon(); return; }
+    case 'sync_frame': return onSyncFrame(ws, m);
+    case 'hit_event': return onHitEvent(ws, m);
+    case 'boss_sync': return onBossSync(ws, m);
+    case 'raid_damage': return onRaidDamage(ws, m);
+    case 'pvp_party': return onPvpParty(ws, m);
+    case 'pvp_pick': return onPvpPick(ws, m);
+    case 'pvp_sync': return onPvpSync(ws, m);
+    case 'pvp_hit': return onPvpHit(ws, m);
+    case 'pvp_event': return onPvpEvent(ws, m);
+    case 'pvp_forfeit': { const B = ws.battle; if (B && B.phase === 'battle') endBattle(B, 1 - ws.side, 'forfeit'); else if (B) abortBattle(B, 'partner_left'); return; }
+    case 'spec_sub': { ws.wantSpec = !!m.v; if (m.v) send(ws, { t: 'spec_list', rooms: specList() }); return; }
+    case 'spec_join': return onSpecJoin(ws, m);
+    case 'spec_leave': return onSpecLeave(ws);
+    case 'spec_cheer': return onSpecCheer(ws, m);
+    default: if (t.startsWith('pve_')) return onPve(ws, m);
+  }
+}
+
 // ------------------------------------------------------------------ 接続
 const server = http.createServer((req, res) => {
   if (req.url === '/' || req.url === '/health') {
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, durable: DURABLE && storageOk, storage: USE_REDIS ? 'redis' : (DATA_DIR ? 'file' : 'none'), online: clients.size }));
+    res.end(JSON.stringify({ ok: true, durable: DURABLE && storageOk, storage: USE_REDIS ? 'redis' : (DATA_DIR ? 'file' : 'none'), online: clients.size, v: 2 }));
+  } else if (req.url === '/rank') {                       // 世界ランキングTOP50（ブラウザや外部ツール用。読み取り専用）
+    res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'access-control-allow-origin': '*' });
+    res.end(JSON.stringify({ top: topList(), total: rankSorted.length }));
   } else { res.writeHead(404); res.end(); }
 });
 const wss = new WebSocketServer({ server, path: '/ws', maxPayload: MAX_PAYLOAD });
@@ -292,12 +984,13 @@ const clients = new Set();
 
 wss.on('connection', ws => {
   ws.alive = true; ws.room = null; ws.info = null; ws.msgCount = 0; ws.lastChat = 0;
+  ws.battle = null; ws.spec = null; ws.lobby = null; ws.pvpQ = null; ws.side = 0; ws.seq = 0; ws.dmgWin = null; ws.cheat = 0; ws.wantPresence = false; ws.wantSpec = false; ws.rl = {};
   ws.nonce = crypto.randomBytes(12).toString('hex');
   clients.add(ws);
   send(ws, { t: 'challenge', nonce: ws.nonce, durable: DURABLE && storageOk });
   ws.on('pong', () => { ws.alive = true; });
   ws.on('message', async data => {
-    if (++ws.msgCount > 400) return ws.close(1008, 'rate');      // 10秒あたり400通まで
+    if (++ws.msgCount > 900) return ws.close(1008, 'rate');      // 10秒あたり900通まで（バトル中の同期を含む）
     let m; try { m = JSON.parse(data.toString()); } catch { return; }
     try { await handle(ws, m); } catch (e) { console.error('handler error', e); }
   });
@@ -305,6 +998,7 @@ wss.on('connection', ws => {
     clients.delete(ws);
     dropFromQueue(ws);
     leaveRoom(ws);
+    if (ws.info) onPlayerGone(ws);
   });
   ws.on('error', () => {});
 });
@@ -322,15 +1016,19 @@ async function handle(ws, m) {
     if (!uuid) return send(ws, { t: 'error', msg: 'bad_hello' });
     ws.info = {
       uuid, name: vname, country: String(m.country || '').toUpperCase().slice(0, 2), verified,
-      mods: new Set((Array.isArray(m.mods) ? m.mods : []).slice(0, 20000).map(String))
+      mods: new Set((Array.isArray(m.mods) ? m.mods : []).slice(0, 20000).map(String)),
+      proto: Math.max(1, Math.min(9, parseInt(m.proto, 10) || 1))
     };
+    { const pr = ranks.get(uuid); if (pr) { pr.name = vname; if (ws.info.country) pr.country = ws.info.country; } }
     console.log(`hello: ${vname} verified=${verified} country=${ws.info.country} mods=${ws.info.mods.size}`);
-    return send(ws, { t: 'welcome', durable: DURABLE && storageOk, verified, online: clients.size });
+    send(ws, { t: 'welcome', durable: DURABLE && storageOk, verified, online: clients.size, proto: 2, features: ['pvp', 'pve', 'rank', 'spec'] });
+    return send(ws, presence());
   }
   if (!ws.info) return send(ws, { t: 'error', msg: 'no_hello' });
 
   switch (m.t) {
     case 'room_create': {
+      if (!enterTrade(ws)) return;
       leaveRoom(ws); dropFromQueue(ws);
       let code; do { code = String(Math.floor(100000 + Math.random() * 900000)); } while (rooms.has(code));
       const room = newRoom('code'); room.code = code; room.members = [ws, null]; ws.room = room; rooms.set(code, room);
@@ -339,10 +1037,12 @@ async function handle(ws, m) {
     case 'room_join': {
       const room = rooms.get(String(m.code || ''));
       if (!room || room.mode !== 'code' || !room.members[0] || room.members[1] || room.members[0] === ws) return send(ws, { t: 'error', msg: 'room_not_found' });
+      if (!enterTrade(ws)) return;
       leaveRoom(ws); dropFromQueue(ws);
       return pairUp(room, room.members[0], ws);
     }
     case 'queue': {
+      if (!enterTrade(ws)) return;
       leaveRoom(ws); dropFromQueue(ws);
       const other = queue.find(w => w !== ws && w.readyState === 1 && !w.room && (ALLOW_SELF || w.info.uuid !== ws.info.uuid));
       if (other) {
@@ -445,8 +1145,14 @@ async function handle(ws, m) {
       if (pending) return send(ws, { t: 'magic_cancel_denied', depositId: id });
       return send(ws, { t: 'magic_cancel_ok', depositId: id });     // もう存在しない（受け取り済み）
     }
-    default: return;
+    default: return handleOnline(ws, m);
   }
+}
+/** 交換を始める前に、PvPの待機・PvEロビー・観戦から抜ける（バトル中は入れない） */
+function enterTrade(ws) {
+  if (ws.battle) { send(ws, { t: 'error', msg: 'busy' }); return false; }
+  dequeuePvp(ws); leaveLobby(ws, true); onSpecLeave(ws);
+  return true;
 }
 
 // ------------------------------------------------------------------ 定期処理
@@ -455,6 +1161,9 @@ setInterval(() => {
   const t = now();
   for (const [id, tr] of trades) if (tr.state !== 'preparing' && t - tr.created > TRADE_KEEP_MS) trades.delete(id);
 }, 10000);
+setInterval(() => { for (const k of pvpQueues.keys()) tryMatch(k); }, 2000);                       // 待つほどレート差の許容が広がるので、定期的にも組み直す
+setInterval(() => { broadcastPresence(); pushSpecList(true); }, 5000);
+setInterval(() => { const t = now(); for (const [k, l] of pairHistory) { const r = l.filter(x => t - x < 3600 * 1000); if (r.length) pairHistory.set(k, r); else pairHistory.delete(k); } }, 600000);
 
 async function start() {
   try { await loadState(); }
@@ -463,9 +1172,9 @@ async function start() {
     storageOk = false;
     const retry = setInterval(async () => { try { await loadState(); storageOk = true; clearInterval(retry); } catch (e2) { console.error('state retry failed', e2.message); } }, 15000);
   }
-  server.listen(PORT, '0.0.0.0', () => console.log(`trade relay listening on :${PORT} (durable=${DURABLE && storageOk}, storage=${USE_REDIS ? 'redis' : DATA_DIR ? 'file' : 'none'})`));
+  server.listen(PORT, '0.0.0.0', () => console.log(`trade+online relay listening on :${PORT} (durable=${DURABLE && storageOk}, storage=${USE_REDIS ? 'redis' : DATA_DIR ? 'file' : 'none'})`));
 }
 process.on('unhandledRejection', e => console.error('unhandledRejection', e));    // 1回のエラーでサーバーが落ちないように
 process.on('uncaughtException', e => console.error('uncaughtException', e));
 if (require.main === module) start();
-module.exports = { handle, clients, getDeposits: () => deposits, getResults: () => results };   // （動作テスト用）
+module.exports = { handle, clients, getDeposits: () => deposits, getResults: () => results, onPlayerGone, ranks, battles, lobbies, pvpQueues, tryMatch, presence, topList };   // （動作テスト用）
