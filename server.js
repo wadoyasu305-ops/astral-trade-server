@@ -58,6 +58,7 @@ const SYNC_MAX_CHARS = 4000;                            // 同期1通の最大�
 const SPEC_MAX = envInt('SPEC_MAX', 200);               // 1試合あたりの観戦者の上限
 const PVP_MAX_NBT = envInt('PVP_MAX_NBT', 60000);       // PvPに出す1体のデータの最大サイズ（観戦者にも配るため交換より小さめ）
 const COST_CAP = envInt('COST_CAP', 12);                // 選出コストの合計上限（各Mobのコストは「あらゆるバフが無い状態」の基礎値から各クライアントが計算して申告する）
+const MOB_COST_MAX = envInt('MOB_COST_MAX', 6);         // 1体あたりのコスト上限（チーム合計は COST_CAP）
 const BP_MAX_CHARS = 4096;                              // 骨格設計図（ホログラム用の数値データ）1体ぶんの上限。テクスチャ画像は送らない
 const MINION_MAX = 4;                                   // 1人あたり同時に同期する取り巻きの上限
 const PVE_MAX_PLAYERS = 8, PVE_MAX_PICKS = 2, PVE_MAX_FLOORS = 120;
@@ -506,7 +507,7 @@ function cleanParty(B, arr) {
     if (!s || !Number.isInteger(s.slot) || s.slot < 0 || s.slot > 63 || seen.has(s.slot) || !isId(s.type)) return null;
     seen.add(s.slot);
     const cost = Math.max(1, Math.min(99, Math.round(Number(s.cost)) || 6));
-    const ok = cost <= B.cost && (B.rule === 'all' || isVanillaType(s.type));      // MODあり無制限は何でも可（未導入MODのMobはホログラムで表示）。バニラ限定はバニラ＋本MODのみ
+    const ok = cost <= MOB_COST_MAX && cost <= B.cost && (B.rule === 'all' || isVanillaType(s.type));      // MODあり無制限は何でも可（未導入MODのMobはホログラムで表示）。バニラ限定はバニラ＋本MODのみ
     out.push({ slot: s.slot, type: s.type, name: String(s.name || '').replace(/[\u0000-\u001f]/g, '').slice(0, 32), level: Math.max(1, Math.min(999, s.level | 0 || 1)), boss: !!s.boss, shiny: !!s.shiny, cost, ok });
   }
   return out;
@@ -1070,6 +1071,11 @@ async function handleOnline(ws, m) {
     case 'pvp_sync': return onPvpSync(ws, m);
     case 'pvp_hit': return onPvpHit(ws, m);
     case 'pvp_event': return onPvpEvent(ws, m);
+    case 'pvp_start_failed': {       // 片方のMODでアリーナの準備などに失敗した: 勝敗なしの無効試合にする（棄権負けにしない）
+      const B = ws.battle; if (!B || B.ended) return;
+      console.log(`pvp start failed by ${ws.info.name}: ${String(m.why || '').slice(0, 60)}`);
+      return abortBattle(B, 'start_failed:' + String(m.why || '').replace(/[^A-Za-z0-9_(),=:]/g, '').slice(0, 40));
+    }
     case 'pvp_forfeit': { const B = ws.battle; if (B && B.phase === 'battle') endBattle(B, 1 - ws.side, 'forfeit'); else if (B) abortBattle(B, 'partner_left'); return; }
     case 'spec_sub': { ws.wantSpec = !!m.v; if (m.v) send(ws, { t: 'spec_list', rooms: specList() }); return; }
     case 'spec_join': return onSpecJoin(ws, m);
