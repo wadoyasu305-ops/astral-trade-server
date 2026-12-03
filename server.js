@@ -497,6 +497,11 @@ function startBattle(key, wa, wb, ia, ib) {
   for (let i = 0; i < 2; i++) send(B.players[i], { t: 'pvp_matched', battle: id, rule, cost: COST_CAP, ranked: B.ranked, you: i, partner: pubPlayer(B.infos[1 - i]), partyMs: PARTY_MS });
   B.timer = setTimeout(() => { if (B.phase === 'party') abortBattle(B, 'party_timeout'); }, PARTY_MS);
 }
+/** 試合の終了・中断で必ず通る: 双方の ws.battle / ws.pvpQ と、観戦者の ws.spec を即座に空にする */
+function releaseBattleLocks(B) {
+  for (const w of B.players) { if (!w) continue; if (w.battle === B) w.battle = null; w.pvpQ = null; }
+  for (const w of B.specs) { if (w.spec === B) w.spec = null; }
+}
 function pubPlayer(info) { return { uuid: info.uuid, name: info.name, country: info.country, verified: info.verified, rating: ratingOf(info), streak: (ranks.get(info.uuid) || {}).streak | 0, icon: (ranks.get(info.uuid) || {}).icon || '' }; }
 
 
@@ -631,6 +636,7 @@ function timeoutBattle(B) {
 async function endBattle(B, winner, reason) {
   if (B.ended) return; B.ended = true; clearTimeout(B.timer);
   B.phase = 'ended';
+  releaseBattleLocks(B);                      // レート計算（Redis待ち）より先に、双方の対戦中ロックを外す＝次の pvp_queue が busy で弾かれない
   let r = [{ counted: false }, { counted: false }];
   try { r = await applyRating(B, winner); } catch (e) { console.error('rating failed', e); }
   console.log(`pvp end: ${B.infos[0].name} vs ${B.infos[1].name} winner=${winner} reason=${reason} rating=${r.map(x => x.delta)}`);
@@ -642,6 +648,7 @@ async function endBattle(B, winner, reason) {
 }
 function abortBattle(B, reason) {
   if (B.ended) return; B.ended = true; clearTimeout(B.timer);
+  releaseBattleLocks(B);
   for (const w of B.players) { if (w) { send(w, { t: 'pvp_abort', battle: B.id, reason }); if (w.battle === B) w.battle = null; } }
   for (const w of B.specs) { send(w, { t: 'spec_end', battle: B.id, winner: -1, reason, rating: [{}, {}] }); w.spec = null; }
   B.specs.clear(); battles.delete(B.id); pushSpecList();
@@ -836,7 +843,9 @@ function onPve(ws, m) {
     case 'pve_clear': {                                                            // この階を突破した（全員が揃うまで次の階へ進まない）
       if (L.state !== 'running') return;
       const f = m.floor | 0; if (f !== L.floor) return;
-      L.cleared.set(u, f); checkBarrier(L);
+      L.cleared.set(u, f);
+      if (L.host === u) for (const w of L.members) if (w !== ws) send(w, { t: 'pve_force_clear', floor: f });      // ホストが突破した階は、ゲストに敵が残っていても同期クリア扱いにする（クリア待ちの固まり防止）
+      checkBarrier(L);
       for (const w of L.members) if (w !== ws) send(w, { t: 'pve_mate_clear', uuid: u, name: ws.info.name, floor: f });
       return;
     }
@@ -916,12 +925,17 @@ function onSyncFrame(ws, m) {
 function onHitEvent(ws, m) {
   const B = ws.battle; if (!B || B.phase !== 'battle' || B.ended) return;
   if (!allowRate(ws, 'hit', 8)) return;
-  const dmg = Number(m.dmg); if (!(dmg > 0) || dmg > HIT_MAX) return;
+  const dmg = Math.max(0, Number(m.dmg) || 0); if (dmg > HIT_MAX) return;
   const idx = m.idx | 0, atk = m.atk | 0;
   if (idx < 0 || idx >= (B.picks[1 - ws.side] || []).length) return;
-  if (!dmgBudget(ws, dmg, HIT_BUDGET_PER_SEC)) { ws.cheat++; return; }
   const kb = Array.isArray(m.kb) ? [num(m.kb[0], 4), num(m.kb[1], 4), num(m.kb[2], 4)] : [0, 0, 0];
-  const out = { idx, dmg, atk: atk < 0 ? -1 : atk, skill: String(m.skill || '').slice(0, 32), kb, fx: Math.max(0, Math.min(8, m.fx | 0)), id: m.id | 0 };
+  const fire = Math.max(0, Math.min(600, m.fire | 0));                                         // 炎上（tick）
+  const eff = [];                                                                               // 状態異常（毒・移動速度低下など）
+  if (Array.isArray(m.eff)) for (const e of m.eff.slice(0, 4)) if (e && NAME_RE.test(String(e.e || ''))) eff.push({ e: String(e.e), a: Math.max(0, Math.min(10, e.a | 0)), d: Math.max(1, Math.min(1200, e.d | 0)) });
+  const hasMotion = kb.some(x => Math.abs(x) > 0.01);
+  if (dmg <= 0 && !hasMotion && !fire && !eff.length) return;                                  // ダメージ0でも、吹き飛ばし・状態異常があれば通す
+  if (dmg > 0 && !dmgBudget(ws, dmg, HIT_BUDGET_PER_SEC)) { ws.cheat++; return; }
+  const out = { idx, dmg, atk: atk < 0 ? -1 : atk, skill: String(m.skill || '').slice(0, 32), kb, fx: Math.max(0, Math.min(8, m.fx | 0)), id: m.id | 0, fire, eff };
   send(B.players[1 - ws.side], { t: 'hit_event', ...out });
   if (B.specs.size) forwardSpec(B, { t: 'spec_hit_event', battle: B.id, side: 1 - ws.side, idx, dmg, fx: out.fx, skill: out.skill });
 }
@@ -1045,6 +1059,8 @@ async function handleOnline(ws, m) {
     case 'set_icon': { if (isId(m.icon)) { const p = profileOf(ws.info); p.icon = m.icon; } return; }
     case 'rank_get': return send(ws, rankPayload(ws.info.uuid));
     case 'pvp_queue': {
+      if (ws.battle && (ws.battle.ended || !battles.has(ws.battle.id))) ws.battle = null;      // 取り残された古い試合は自己修復
+      if (ws.spec && (ws.spec.ended || !battles.has(ws.spec.id))) ws.spec = null;
       if (ws.battle || ws.spec) return send(ws, { t: 'error', msg: 'busy' });
       const rule = m.rule === 'vanilla' ? 'vanilla' : 'all';
       leaveRoom(ws); dropFromQueue(ws); dequeuePvp(ws); leaveLobby(ws, true);
