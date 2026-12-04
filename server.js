@@ -448,6 +448,16 @@ function validBp(bp) {
   if (!bp || typeof bp !== 'object' || !Array.isArray(bp.parts) || bp.parts.length > 40) return false;
   return JSON.stringify(bp).length <= BP_MAX_CHARS;
 }
+/** 全ルールのキューから、この ws と同じ uuid の待機エントリをすべて消す（古い接続・前の試合の取り残しの掃除） */
+function purgeQueues(ws) {
+  let n = 0;
+  for (const q of pvpQueues.values()) for (let i = q.length - 1; i >= 0; i--) {
+    const e = q[i];
+    if (e.ws === ws || (e.ws.info && ws.info && e.ws.info.uuid === ws.info.uuid)) { q.splice(i, 1); n++; }
+  }
+  ws.pvpQ = null;
+  return n;
+}
 function dequeuePvp(ws) {
   if (!ws.pvpQ) return;
   const q = pvpQueues.get(ws.pvpQ);
@@ -455,12 +465,14 @@ function dequeuePvp(ws) {
   ws.pvpQ = null;
 }
 function ratingOf(info) { const p = ranks.get(info.uuid); return p ? p.rating : RATING_START; }
-function tryMatch(key) {
-  const q = pvpQueues.get(key); if (!q || q.length < 2) return;
+const MATCH_WINDOW_BASE = envInt('MATCH_WINDOW_BASE', 300);         // マッチングで許容するレート差の初期値（待つほど広がる）。1回戦の直後でも即マッチするよう広めにしてある
+function tryMatch(key, verbose) {
+  const q = pvpQueues.get(key);
+  if (!q || q.length < 2) { if (verbose) console.log(`pvp tryMatch[${key}]: waiting=${q ? q.length : 0} (need 2) -> no pair`); return; }
   const t = now();
-  const alive = q.filter(e => e.ws.readyState === 1);
+  const alive = q.filter(e => e.ws.readyState === 1 && e.ws.info);
   q.length = 0; q.push(...alive);
-  let again = true;
+  let again = true, matched = 0, nearest = null;
   while (again) {
     again = false;
     let best = null;
@@ -469,17 +481,20 @@ function tryMatch(key) {
       if (!ALLOW_SELF && a.ws.info.uuid === b.ws.info.uuid) continue;
       const diff = Math.abs(ratingOf(a.ws.info) - ratingOf(b.ws.info));
       const wait = Math.max(t - a.since, t - b.since);
-      const window = 120 + Math.floor(wait / 5000) * 40;          // 待つほど許容レート差が広がる
+      const window = MATCH_WINDOW_BASE + Math.floor(wait / 5000) * 40;          // 待つほど許容レート差が広がる
+      if (!nearest || diff < nearest.diff) nearest = { diff, window, a: a.ws.info.name, b: b.ws.info.name };
       if (diff <= window && (!best || diff < best.diff)) best = { i, j, diff };
     }
     if (best) {
       const [a, b] = [q[best.i], q[best.j]];
       q.splice(best.j, 1); q.splice(best.i, 1);
       a.ws.pvpQ = null; b.ws.pvpQ = null;
+      matched++;
       startBattle(key, a.ws, b.ws, a.icon, b.icon);
       again = true;
     }
   }
+  if (verbose) console.log(`pvp tryMatch[${key}]: waiting=${q.length + matched * 2} matched=${matched} left=${q.length}` + (matched ? '' : nearest ? ` -> no pair (closest ${nearest.a}/${nearest.b} diff=${nearest.diff} window=${nearest.window})` : ' -> no pair (only same-uuid entries)'));
 }
 
 function startBattle(key, wa, wb, ia, ib) {
@@ -1059,19 +1074,30 @@ async function handleOnline(ws, m) {
     case 'set_icon': { if (isId(m.icon)) { const p = profileOf(ws.info); p.icon = m.icon; } return; }
     case 'rank_get': return send(ws, rankPayload(ws.info.uuid));
     case 'pvp_queue': {
-      if (ws.battle && (ws.battle.ended || !battles.has(ws.battle.id))) ws.battle = null;      // 取り残された古い試合は自己修復
-      if (ws.spec && (ws.spec.ended || !battles.has(ws.spec.id))) ws.spec = null;
-      if (ws.battle || ws.spec) return send(ws, { t: 'error', msg: 'busy' });
       const rule = m.rule === 'vanilla' ? 'vanilla' : 'all';
-      leaveRoom(ws); dropFromQueue(ws); dequeuePvp(ws); leaveLobby(ws, true);
+      const purged = purgeQueues(ws);                                                              // ① 古い待機エントリ（同じws・同じuuid）を全ルールから完全に削除
+      let abandoned = '';
+      if (ws.battle) {                                                                              // ② 前の試合の取り残し: 終了済みなら無条件で解除。まだ進行中なのに待機に入るなら、その試合は離脱（棄権）扱い
+        const B0 = ws.battle; ws.battle = null;
+        if (!B0.ended) { abandoned = B0.id; if (B0.phase === 'battle') endBattle(B0, 1 - ws.side, 'forfeit'); else abortBattle(B0, 'partner_left'); }
+      }
+      if (ws.spec) onSpecLeave(ws);
+      ws.spec = null;
+      leaveRoom(ws); dropFromQueue(ws); leaveLobby(ws, true);
       const key = pvpKey(rule);
       if (!pvpQueues.has(key)) pvpQueues.set(key, []);
       const icon = isId(m.icon) ? m.icon : '';
       if (icon) profileOf(ws.info).icon = icon;
       pvpQueues.get(key).push({ ws, since: now(), icon });
       ws.pvpQ = key;
+      console.log(`pvp_queue from ${ws.info.name}: rule=${rule} purged=${purged} abandoned=${abandoned || '-'} queues=[${[...pvpQueues].map(([k, q]) => k + ':' + q.length).join(', ')}]`);
       send(ws, { t: 'pvp_queued', rule, cost: COST_CAP, rating: ratingOf(ws.info) });
-      tryMatch(key); pushPresenceSoon(); return;
+      tryMatch(key, true); pushPresenceSoon(); return;
+    }
+    case 'pvp_local_end': {          // 自分のローカル試合だけ先に終わった（時間切れ・退場など）: 中継サーバーも、KOの数と残りHPで決着させる
+      const B = ws.battle;
+      if (B && B.phase === 'battle' && !B.ended && now() - B.startedAt > 15000) { console.log(`pvp local end reported by ${ws.info.name} -> evaluating`); timeoutBattle(B); }
+      return;
     }
     case 'pvp_cancel': { dequeuePvp(ws); send(ws, { t: 'pvp_cancelled' }); pushPresenceSoon(); return; }
     case 'sync_frame': return onSyncFrame(ws, m);
